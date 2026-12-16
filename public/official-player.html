@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="referrer" content="no-referrer" />
+    <title>DramaLive Official Player Engine</title>
+    <style>
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        padding: 0;
+        background: #000;
+        overflow: hidden;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      #player {
+        width: 100%;
+        height: 100%;
+      }
+      #player video {
+        width: 100% !important;
+        height: 100% !important;
+        object-fit: var(--video-fit, contain) !important;
+      }
+      .media-control {
+        transition: opacity 0.25s ease !important;
+      }
+      .media-control[data-media-control] .media-control-background[data-background] {
+        background: linear-gradient(transparent, rgba(0, 0, 0, 0.85)) !important;
+      }
+      .media-control[data-media-control] .media-control-layer[data-controls] .bar-container[data-seekbar] .bar-background[data-seekbar] .bar-fill-2[data-seekbar] {
+        background-color: #ef4444 !important;
+      }
+    </style>
+    <script src="https://cdn.jsdelivr.net/npm/clappr@0.3.13/dist/clappr.min.js"></script>
+    <script>
+      !(function () {
+        var u = window.Clappr && window.Clappr.Utils;
+        if (u && typeof u.listContainsIgnoreCase !== 'function') {
+          u.listContainsIgnoreCase = function (s, arr) {
+            return (
+              typeof s === 'string' &&
+              Array.isArray(arr) &&
+              arr.some(function (x) {
+                return typeof x === 'string' && x.toLowerCase() === s.toLowerCase();
+              })
+            );
+          };
+        }
+      })();
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.2/dist/hls.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@clappr/hlsjs-playback@3.1.0/dist/hlsjs-playback.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/gh/clappr/dash-shaka-playback@2.3.6/dist/dash-shaka-playback.js"></script>
+    <script src="https://cdn.jsdelivr.net/gh/clappr/clappr-level-selector-plugin@0.3.0/dist/level-selector.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/clappr-pip-plugin@2.0.1/dist/clappr-pip-plugin.js"></script>
+  </head>
+  <body>
+    <div id="player"></div>
+    <script>
+      (function () {
+        var params = new URLSearchParams(window.location.search);
+        var streamSrc = params.get('src') || '';
+        var directUrl = params.get('direct') || '';
+        var format = params.get('format') || 'hls';
+        var rawUrl = params.get('raw') || '';
+        var headersParam = params.get('h') || '';
+        var sslParam = params.get('ssl') === '1';
+        var kidHex = params.get('kid') || '';
+        var keyHex = params.get('key') || '';
+        var muted = params.get('muted') === '1';
+        var volume = parseFloat(params.get('vol') || '0.9');
+        if (!isFinite(volume) || volume < 0 || volume > 1) volume = 0.9;
+
+        function notify(type, extra) {
+          try {
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage(
+                Object.assign({ type: type }, extra || {}),
+                window.location.origin
+              );
+            }
+          } catch (e) {}
+        }
+
+        if (!window.Clappr) {
+          notify('player:engine-fallback', { reason: 'Clappr unavailable' });
+          return;
+        }
+
+        if (!streamSrc) {
+          notify('player:disconnected', { reason: 'رابط البث فارغ' });
+          return;
+        }
+
+        var player = null;
+        var hasPlayed = false;
+        var networkRetries = 0;
+        var mediaRetries = 0;
+        var triedDirect = false;
+        var disconnectedEmitted = false;
+        var stallTimer = null;
+        var retryTimer = null;
+
+        function clearTimers() {
+          if (stallTimer) {
+            clearTimeout(stallTimer);
+            stallTimer = null;
+          }
+          if (retryTimer) {
+            clearTimeout(retryTimer);
+            retryTimer = null;
+          }
+        }
+
+        function emitDisconnect(reason) {
+          if (disconnectedEmitted) return;
+          disconnectedEmitted = true;
+          clearTimers();
+          notify('player:disconnected', { reason: reason || 'انقطاع البث المباشر' });
+        }
+
+        function buildProxyUrl(target) {
+          var p = new URLSearchParams();
+          p.set('url', target);
+          if (headersParam) p.set('h', headersParam);
+          if (sslParam) p.set('ssl', '1');
+          return '/api/stream/proxy?' + p.toString();
+        }
+
+        function mountPlayer(activeUrl) {
+          if (player) {
+            try {
+              player.destroy();
+            } catch (e) {}
+            player = null;
+          }
+          clearTimers();
+
+          var plugins = [];
+          if (format === 'dash' && window.DashShakaPlayback) {
+            plugins.push(window.DashShakaPlayback);
+          } else if (window.HlsjsPlayback) {
+            plugins.push(window.HlsjsPlayback);
+          }
+          if (window.LevelSelector) {
+            plugins.push(window.LevelSelector);
+          }
+          if (window.ClapprPipPlugin) {
+            plugins.push(window.ClapprPipPlugin);
+          }
+
+          var clearKeysObj = {};
+          if (kidHex && keyHex) {
+            clearKeysObj[kidHex] = keyHex;
+          }
+
+          var shakaCfg = {
+            streaming: {
+              bufferingGoal: 25,
+              rebufferingGoal: 4,
+              retryParameters: {
+                maxAttempts: 5,
+                baseDelay: 1000,
+                backoffFactor: 1.8,
+              },
+            },
+          };
+          if (kidHex && keyHex) {
+            shakaCfg.drm = {
+              clearKeys: clearKeysObj,
+              preferredKeySystems: ['org.w3.clearkey'],
+            };
+          }
+
+          var config = {
+            source: activeUrl,
+            parentId: '#player',
+            width: '100%',
+            height: '100%',
+            autoPlay: true,
+            mute: muted,
+            playback: {
+              playInline: true,
+              recycleVideo: false,
+              hlsjsConfig: {
+                enableWorker: true,
+                lowLatencyMode: false,
+                backBufferLength: 30,
+                maxBufferLength: 45,
+                maxMaxBufferLength: 90,
+                maxBufferHole: 0.5,
+                manifestLoadingTimeOut: 16000,
+                manifestLoadingMaxRetry: 4,
+                manifestLoadingRetryDelay: 1000,
+                levelLoadingTimeOut: 16000,
+                levelLoadingMaxRetry: 4,
+                levelLoadingRetryDelay: 1000,
+                fragLoadingTimeOut: 20000,
+                fragLoadingMaxRetry: 6,
+                fragLoadingRetryDelay: 1000,
+                startFragPrefetch: true,
+                capLevelToPlayerSize: true,
+              },
+            },
+            plugins: plugins,
+            levelSelectorConfig: {
+              title: 'الجودة',
+              labels: {},
+            },
+            shakaConfiguration: shakaCfg,
+            shakaOnBeforeLoad: function (shakaInstance) {
+              try {
+                var net = shakaInstance.getNetworkingEngine && shakaInstance.getNetworkingEngine();
+                if (net && rawUrl) {
+                  net.registerRequestFilter(function (_type, request) {
+                    request.uris = request.uris.map(function (uri) {
+                      if (uri.indexOf('/api/stream/proxy') !== -1) return uri;
+                      var target = uri;
+                      var originPrefix = window.location.origin + '/';
+                      if (uri.indexOf(originPrefix) === 0) {
+                        var rel = uri.slice(originPrefix.length);
+                        if (rel.indexOf('api/stream/') === 0) {
+                          rel = rel.slice('api/stream/'.length);
+                        }
+                        try {
+                          target = new URL(rel, rawUrl).toString();
+                        } catch (e) {}
+                      }
+                      return buildProxyUrl(target);
+                    });
+                  });
+                }
+              } catch (e) {}
+            },
+          };
+
+          if (format === 'hls') {
+            config.mimeType = 'application/x-mpegURL';
+          } else if (format === 'dash') {
+            config.mimeType = 'application/dash+xml';
+          }
+
+          try {
+            player = new window.Clappr.Player(config);
+          } catch (e) {
+            notify('player:engine-fallback', { reason: 'تعذر تهيئة المشغل الرئيسي' });
+            return;
+          }
+
+          try {
+            player.setVolume(muted ? 0 : Math.round(volume * 100));
+          } catch (e) {}
+
+          var hookHlsEvents = function () {
+            try {
+              var pb = player && player.core && player.core.getCurrentPlayback && player.core.getCurrentPlayback();
+              if (!pb) return;
+
+              if (pb._hls && !pb._dlHooked) {
+                pb._dlHooked = true;
+                var hls = pb._hls;
+                var HlsCls = window.Hls;
+                if (HlsCls && HlsCls.Events) {
+                  hls.on(HlsCls.Events.FRAG_BUFFERED, function () {
+                    networkRetries = 0;
+                    mediaRetries = 0;
+                    clearTimers();
+                    notify('player:playing');
+                  });
+
+                  hls.on(HlsCls.Events.ERROR, function (_evt, data) {
+                    if (!data || !data.fatal) return;
+
+                    if (HlsCls.ErrorTypes && data.type === HlsCls.ErrorTypes.MEDIA_ERROR) {
+                      if (mediaRetries < 3) {
+                        mediaRetries += 1;
+                        try {
+                          if (mediaRetries === 2 && hls.swapAudioCodec) hls.swapAudioCodec();
+                          hls.recoverMediaError();
+                          return;
+                        } catch (e) {}
+                      }
+                    }
+
+                    if (HlsCls.ErrorTypes && data.type === HlsCls.ErrorTypes.NETWORK_ERROR) {
+                      // Try direct HTTPS CDN once if proxy path failed on initial manifest load
+                      if (
+                        !hasPlayed &&
+                        !triedDirect &&
+                        directUrl &&
+                        directUrl.indexOf('https://') === 0
+                      ) {
+                        triedDirect = true;
+                        networkRetries = 0;
+                        mountPlayer(directUrl);
+                        return;
+                      }
+
+                      // In-place network recovery if stream was playing or transient blip occurred
+                      if (networkRetries < 3) {
+                        networkRetries += 1;
+                        var delay = networkRetries === 1 ? 1200 : networkRetries === 2 ? 2500 : 4500;
+                        notify('player:buffering', { recovering: true });
+                        retryTimer = setTimeout(function () {
+                          try {
+                            hls.startLoad();
+                          } catch (e) {
+                            emitDisconnect(data.details || 'network_error');
+                          }
+                        }, delay);
+                        return;
+                      }
+                    }
+
+                    emitDisconnect(data.details || 'stream_disconnected');
+                  });
+                }
+              }
+            } catch (e) {}
+          };
+
+          player.on(window.Clappr.Events.PLAYER_READY, function () {
+            notify('player:ready');
+            setTimeout(hookHlsEvents, 250);
+          });
+
+          player.on(window.Clappr.Events.PLAYER_PLAY, function () {
+            hasPlayed = true;
+            networkRetries = 0;
+            mediaRetries = 0;
+            clearTimers();
+            notify('player:playing');
+            hookHlsEvents();
+          });
+
+          player.on(window.Clappr.Events.PLAYER_PAUSE, function () {
+            clearTimers();
+            notify('player:paused');
+          });
+
+          player.on(window.Clappr.Events.PLAYER_ERROR, function (err) {
+            hookHlsEvents();
+            // Let hls.js recovery logic handle HLS errors unless non-HLS playback failed outright
+            var pb = player && player.core && player.core.getCurrentPlayback && player.core.getCurrentPlayback();
+            if (pb && pb._hls) return;
+
+            if (!hasPlayed && !triedDirect && directUrl && directUrl.indexOf('https://') === 0) {
+              triedDirect = true;
+              mountPlayer(directUrl);
+              return;
+            }
+            emitDisconnect((err && (err.description || err.message)) || 'تعذر تشغيل البث');
+          });
+
+          // Monitor underlying <video> for true prolonged stall (> 18s without recovery)
+          setTimeout(function () {
+            var v = document.querySelector('#player video');
+            if (!v) return;
+            v.addEventListener('waiting', function () {
+              notify('player:buffering');
+              if (stallTimer) clearTimeout(stallTimer);
+              stallTimer = setTimeout(function () {
+                if (v.paused) return;
+                // Attempt in-place reload once at 10s, then disconnect only if still dead 10s later
+                try {
+                  var pb = player && player.core && player.core.getCurrentPlayback && player.core.getCurrentPlayback();
+                  if (pb && pb._hls) {
+                    pb._hls.startLoad();
+                  }
+                } catch (e) {}
+                stallTimer = setTimeout(function () {
+                  if (!v.paused && v.readyState < 3) {
+                    emitDisconnect('توقف البث من المصدر');
+                  }
+                }, 10000);
+              }, 9000);
+            });
+            v.addEventListener('playing', function () {
+              hasPlayed = true;
+              clearTimers();
+              notify('player:playing');
+            });
+            v.addEventListener('canplay', function () {
+              clearTimers();
+              notify('player:playing');
+            });
+          }, 400);
+        }
+
+        window.addEventListener('message', function (event) {
+          if (event.origin !== window.location.origin || !event.data || !player) return;
+          var cmd = event.data;
+          try {
+            if (cmd.type === 'cmd:play') player.play();
+            else if (cmd.type === 'cmd:pause') player.pause();
+            else if (cmd.type === 'cmd:mute') {
+              muted = Boolean(cmd.muted);
+              if (muted) player.mute();
+              else {
+                player.unmute();
+                player.setVolume(Math.round(volume * 100));
+              }
+            } else if (cmd.type === 'cmd:volume' && typeof cmd.volume === 'number') {
+              volume = cmd.volume;
+              muted = volume === 0;
+              if (muted) player.mute();
+              else {
+                player.unmute();
+                player.setVolume(Math.round(volume * 100));
+              }
+            } else if (cmd.type === 'cmd:fit') {
+              var pEl = document.getElementById('player');
+              if (pEl) {
+                pEl.style.setProperty('--video-fit', cmd.fit === 'cover' ? 'cover' : 'contain');
+              }
+            } else if (cmd.type === 'cmd:reload') {
+              hasPlayed = false;
+              networkRetries = 0;
+              mediaRetries = 0;
+              disconnectedEmitted = false;
+              mountPlayer(streamSrc);
+            }
+          } catch (e) {}
+        });
+
+        mountPlayer(streamSrc);
+      })();
+    </script>
+  </body>
+</html>
